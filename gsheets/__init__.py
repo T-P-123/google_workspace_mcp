@@ -12,6 +12,7 @@ from .sheets_tools import (
     create_spreadsheet,
     create_sheet,
 )
+from .sheets_tools_extended import *  # noqa: F401, F403
 
 __all__ = [
     "list_spreadsheets",

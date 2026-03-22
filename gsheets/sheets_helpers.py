@@ -541,6 +541,43 @@ def _color_to_hex(color: Optional[dict]) -> Optional[str]:
     return f"#{red:02X}{green:02X}{blue:02X}"
 
 
+def _index_to_column_letter(index: int) -> str:
+    """Convert zero-based column index to A1 column letter(s). 0->A, 25->Z, 26->AA."""
+    result = ""
+    idx = index
+    while True:
+        result = chr(idx % 26 + ord("A")) + result
+        idx = idx // 26 - 1
+        if idx < 0:
+            break
+    return result
+
+
+async def _resolve_sheet_id(service, spreadsheet_id: str, sheet_name: str = None) -> int:
+    """Resolve numeric sheet ID from sheet name. Returns first sheet ID if name is None."""
+    import asyncio
+
+    metadata = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets.properties(sheetId,title)",
+        )
+        .execute
+    )
+    sheets = metadata.get("sheets", [])
+    if not sheets:
+        raise UserInputError(f"Spreadsheet {spreadsheet_id} has no sheets.")
+    if sheet_name is None:
+        return sheets[0]["properties"]["sheetId"]
+    for sheet in sheets:
+        if sheet["properties"]["title"] == sheet_name:
+            return sheet["properties"]["sheetId"]
+    raise UserInputError(
+        f"Sheet '{sheet_name}' not found. Available: {[s['properties']['title'] for s in sheets]}"
+    )
+
+
 def _grid_range_to_a1(grid_range: dict, sheet_titles: dict[int, str]) -> str:
     """
     Convert a GridRange to an A1-like string using known sheet titles.
