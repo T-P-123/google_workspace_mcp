@@ -555,8 +555,6 @@ def _index_to_column_letter(index: int) -> str:
 
 async def _resolve_sheet_id(service, spreadsheet_id: str, sheet_name: str = None) -> int:
     """Resolve numeric sheet ID from sheet name. Returns first sheet ID if name is None."""
-    import asyncio
-
     metadata = await asyncio.to_thread(
         service.spreadsheets()
         .get(

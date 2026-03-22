@@ -14,12 +14,13 @@ from auth.service_decorator import require_google_service, require_multiple_serv
 from core.server import server
 from core.utils import handle_http_errors, UserInputError
 from gsheets.sheets_helpers import (
+    _color_to_hex,
+    _column_to_index,
     _index_to_column_letter,
     _parse_a1_range,
     _parse_hex_color,
     _resolve_sheet_id,
     _split_sheet_and_range,
-    _column_to_index,
 )
 
 logger = logging.getLogger(__name__)
@@ -290,14 +291,6 @@ async def read_cell_format(
     start_col = grid_data.get("startColumn", 0)
     rows = grid_data.get("rowData", [])
 
-    def _rgba_to_hex(color_dict):
-        if not color_dict:
-            return None
-        r = int(color_dict.get("red", 0) * 255)
-        g = int(color_dict.get("green", 0) * 255)
-        b = int(color_dict.get("blue", 0) * 255)
-        return f"#{r:02x}{g:02x}{b:02x}"
-
     cell_formats = []
     for r_idx, row in enumerate(rows):
         for c_idx, cell in enumerate(row.get("values", [])):
@@ -321,12 +314,12 @@ async def read_cell_format(
                 parts.append(f"fontSize={tf['fontSize']}")
             if tf.get("fontFamily"):
                 parts.append(f"font={tf['fontFamily']}")
-            fg = _rgba_to_hex(tf.get("foregroundColorStyle", {}).get("rgbColor") or tf.get("foregroundColor"))
+            fg = _color_to_hex(tf.get("foregroundColorStyle", {}).get("rgbColor") or tf.get("foregroundColor"))
             if fg:
                 parts.append(f"textColor={fg}")
 
-            bg = _rgba_to_hex(fmt.get("backgroundColorStyle", {}).get("rgbColor") or fmt.get("backgroundColor"))
-            if bg and bg != "#ffffff":
+            bg = _color_to_hex(fmt.get("backgroundColorStyle", {}).get("rgbColor") or fmt.get("backgroundColor"))
+            if bg and bg != "#FFFFFF":
                 parts.append(f"bgColor={bg}")
 
             ha = fmt.get("horizontalAlignment")
@@ -1092,8 +1085,11 @@ async def ungroup_rows(
         }
     }
 
+    from googleapiclient.errors import HttpError
+
     removed = 0
-    while True:
+    max_levels = 8  # Sheets supports up to 4 nesting levels; 8 for safety
+    while removed < max_levels:
         try:
             await asyncio.to_thread(
                 service.spreadsheets()
@@ -1101,7 +1097,7 @@ async def ungroup_rows(
                 .execute
             )
             removed += 1
-        except Exception:
+        except HttpError:
             break
 
     return (
