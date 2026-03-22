@@ -925,3 +925,237 @@ async def duplicate_sheet(
         f"  New name: {props['title']}\n"
         f"  New sheet ID: {props['sheetId']}"
     )
+
+
+@server.tool()
+@handle_http_errors("share_spreadsheet", is_read_only=False, service_type="sheets")
+@require_multiple_services([
+    {"service_type": "drive", "scopes": "drive_file", "param_name": "drive_service"},
+])
+async def share_spreadsheet(
+    drive_service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    recipients: str,
+    send_notification: bool = True,
+) -> str:
+    """
+    Share a spreadsheet with one or more users.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        recipients (str): JSON array of {"email": "user@example.com", "role": "reader|commenter|writer"}.
+            Required.
+        send_notification (bool): Whether to send email notification. Defaults to True.
+
+    Returns:
+        str: Summary of shared permissions.
+    """
+    logger.info(f"[share_spreadsheet] Invoked. Email: '{user_google_email}'")
+
+    try:
+        parsed = json.loads(recipients)
+    except json.JSONDecodeError as e:
+        raise UserInputError(f"Invalid JSON for 'recipients': {e}")
+
+    if not isinstance(parsed, list) or not parsed:
+        raise UserInputError("'recipients' must be a non-empty JSON array.")
+
+    valid_roles = {"reader", "commenter", "writer"}
+    results = []
+    for item in parsed:
+        email = item.get("email")
+        role = item.get("role", "reader")
+        if not email:
+            raise UserInputError(f"Each recipient needs 'email'. Got: {item}")
+        if role not in valid_roles:
+            raise UserInputError(f"Invalid role '{role}'. Must be: {', '.join(valid_roles)}")
+
+        await asyncio.to_thread(
+            drive_service.permissions()
+            .create(
+                fileId=spreadsheet_id,
+                body={"type": "user", "role": role, "emailAddress": email},
+                sendNotificationEmail=send_notification,
+                fields="id",
+            )
+            .execute
+        )
+        results.append(f"  {email}: {role}")
+
+    return (
+        f"Shared spreadsheet {spreadsheet_id} ({user_google_email}):\n"
+        + "\n".join(results)
+    )
+
+
+@server.tool()
+@handle_http_errors("group_rows", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def group_rows(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    groups: str,
+    sheet_name: Optional[str] = None,
+) -> str:
+    """
+    Create collapsible row groups (like outlining/grouping in Sheets UI).
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        groups (str): JSON array of {"start_row": 2, "end_row": 5} objects (1-based inclusive). Required.
+        sheet_name (str): Name of the sheet. Defaults to first sheet.
+
+    Returns:
+        str: Confirmation message.
+    """
+    logger.info(f"[group_rows] Invoked. Email: '{user_google_email}'")
+
+    try:
+        parsed = json.loads(groups)
+    except json.JSONDecodeError as e:
+        raise UserInputError(f"Invalid JSON for 'groups': {e}")
+
+    if not isinstance(parsed, list) or not parsed:
+        raise UserInputError("'groups' must be a non-empty JSON array.")
+
+    sheet_id = await _resolve_sheet_id(service, spreadsheet_id, sheet_name)
+
+    requests = []
+    for g in parsed:
+        start = g.get("start_row")
+        end = g.get("end_row")
+        if start is None or end is None:
+            raise UserInputError(f"Each group needs 'start_row' and 'end_row'. Got: {g}")
+        requests.append({
+            "addDimensionGroup": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": start - 1,
+                    "endIndex": end,
+                }
+            }
+        })
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests})
+        .execute
+    )
+
+    return (
+        f"Created {len(requests)} row group(s) in spreadsheet {spreadsheet_id} "
+        f"({user_google_email})."
+    )
+
+
+@server.tool()
+@handle_http_errors("ungroup_rows", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def ungroup_rows(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    start_row: int = 1,
+    end_row: int = 500,
+    sheet_name: Optional[str] = None,
+) -> str:
+    """
+    Remove row grouping from a range. Removes one nesting level per call.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        start_row (int): Start row (1-based). Defaults to 1.
+        end_row (int): End row (1-based). Defaults to 500.
+        sheet_name (str): Name of the sheet. Defaults to first sheet.
+
+    Returns:
+        str: Confirmation message.
+    """
+    logger.info(f"[ungroup_rows] Invoked. Email: '{user_google_email}'")
+
+    sheet_id = await _resolve_sheet_id(service, spreadsheet_id, sheet_name)
+
+    request = {
+        "deleteDimensionGroup": {
+            "range": {
+                "sheetId": sheet_id,
+                "dimension": "ROWS",
+                "startIndex": start_row - 1,
+                "endIndex": end_row,
+            }
+        }
+    }
+
+    removed = 0
+    while True:
+        try:
+            await asyncio.to_thread(
+                service.spreadsheets()
+                .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": [request]})
+                .execute
+            )
+            removed += 1
+        except Exception:
+            break
+
+    return (
+        f"Removed {removed} grouping level(s) from rows {start_row}-{end_row} "
+        f"in spreadsheet {spreadsheet_id} ({user_google_email})."
+    )
+
+
+@server.tool()
+@handle_http_errors("raw_batch_update", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def raw_batch_update(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    requests: str,
+) -> str:
+    """
+    Execute raw Google Sheets batchUpdate requests. This gives direct access to the
+    full Sheets API for any operation not covered by other tools (merge cells,
+    pivot tables, data validation, advanced formatting, etc.).
+
+    See: https://developers.google.com/sheets/api/reference/rest/v4/spreadsheets/request
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        requests (str): JSON array of Sheets API request objects. Required.
+            Example: [{"mergeCells": {"range": {"sheetId": 0, "startRowIndex": 0,
+            "endRowIndex": 2, "startColumnIndex": 0, "endColumnIndex": 3},
+            "mergeType": "MERGE_ALL"}}]
+
+    Returns:
+        str: JSON response from the API.
+    """
+    logger.info(f"[raw_batch_update] Invoked. Email: '{user_google_email}'")
+
+    try:
+        parsed = json.loads(requests)
+    except json.JSONDecodeError as e:
+        raise UserInputError(f"Invalid JSON for 'requests': {e}")
+
+    if not isinstance(parsed, list) or not parsed:
+        raise UserInputError("'requests' must be a non-empty JSON array.")
+
+    result = await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": parsed})
+        .execute
+    )
+
+    replies = result.get("replies", [])
+    return (
+        f"Executed {len(parsed)} request(s) on spreadsheet {spreadsheet_id} "
+        f"({user_google_email}).\n"
+        f"Replies: {json.dumps(replies, indent=2, default=str)}"
+    )
