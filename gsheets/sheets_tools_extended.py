@@ -151,3 +151,200 @@ async def get_sheet_formulas(
         + "\n".join(formatted_rows[:50])
         + (f"\n... and {len(values) - 50} more rows" if len(values) > 50 else "")
     )
+
+
+@server.tool()
+@handle_http_errors("find_in_spreadsheet", is_read_only=True, service_type="sheets")
+@require_google_service("sheets", "sheets_read")
+async def find_in_spreadsheet(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    query: str,
+    sheet_name: Optional[str] = None,
+    case_sensitive: bool = False,
+    max_results: int = 50,
+) -> str:
+    """
+    Search for text across all cells in a spreadsheet. Returns matching cell
+    references and values.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        query (str): Text to search for. Required.
+        sheet_name (str): Limit search to a specific sheet. Optional.
+        case_sensitive (bool): Whether to match case. Defaults to False.
+        max_results (int): Maximum matches to return. Defaults to 50.
+
+    Returns:
+        str: List of matching cells with sheet, cell reference, and value.
+    """
+    logger.info(
+        f"[find_in_spreadsheet] Invoked. Email: '{user_google_email}', "
+        f"Spreadsheet: {spreadsheet_id}, Query: '{query}'"
+    )
+
+    if not query:
+        raise UserInputError("'query' is required.")
+
+    metadata = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets.properties.title",
+        )
+        .execute
+    )
+
+    sheets = [s["properties"]["title"] for s in metadata.get("sheets", [])]
+    if sheet_name:
+        if sheet_name not in sheets:
+            raise UserInputError(
+                f"Sheet '{sheet_name}' not found. Available: {sheets}"
+            )
+        sheets = [sheet_name]
+
+    search_query = query if case_sensitive else query.lower()
+    results = []
+
+    for sname in sheets:
+        if len(results) >= max_results:
+            break
+
+        response = await asyncio.to_thread(
+            service.spreadsheets()
+            .values()
+            .get(spreadsheetId=spreadsheet_id, range=sname)
+            .execute
+        )
+
+        values = response.get("values", [])
+        for row_idx, row in enumerate(values):
+            for col_idx, cell_value in enumerate(row):
+                if len(results) >= max_results:
+                    break
+                cell_str = str(cell_value)
+                compare = cell_str if case_sensitive else cell_str.lower()
+                if search_query in compare:
+                    col_letter = _index_to_column_letter(col_idx)
+                    cell_ref = f"{col_letter}{row_idx + 1}"
+                    results.append(f"  {sname}!{cell_ref}: {cell_str}")
+
+    if not results:
+        return (
+            f"No matches for '{query}' in spreadsheet {spreadsheet_id} "
+            f"({user_google_email})."
+        )
+
+    return (
+        f"Found {len(results)} match(es) for '{query}' in spreadsheet "
+        f"{spreadsheet_id} ({user_google_email}):\n"
+        + "\n".join(results)
+    )
+
+
+@server.tool()
+@handle_http_errors("read_cell_format", is_read_only=True, service_type="sheets")
+@require_google_service("sheets", "sheets_read")
+async def read_cell_format(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    range_name: str,
+) -> str:
+    """
+    Read cell formatting metadata (bold, italic, colors, fonts, borders,
+    alignment, number format) for a range.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        range_name (str): A1 notation range to inspect. Required.
+
+    Returns:
+        str: Formatted description of cell styles.
+    """
+    logger.info(
+        f"[read_cell_format] Invoked. Email: '{user_google_email}', "
+        f"Spreadsheet: {spreadsheet_id}, Range: {range_name}"
+    )
+
+    response = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            ranges=[range_name],
+            includeGridData=True,
+            fields="sheets.data(startRow,startColumn,rowData.values.userEnteredFormat)",
+        )
+        .execute
+    )
+
+    sheets_data = response.get("sheets", [])
+    if not sheets_data or not sheets_data[0].get("data"):
+        return f"No formatting data found for range '{range_name}'."
+
+    grid_data = sheets_data[0]["data"][0]
+    start_row = grid_data.get("startRow", 0)
+    start_col = grid_data.get("startColumn", 0)
+    rows = grid_data.get("rowData", [])
+
+    def _rgba_to_hex(color_dict):
+        if not color_dict:
+            return None
+        r = int(color_dict.get("red", 0) * 255)
+        g = int(color_dict.get("green", 0) * 255)
+        b = int(color_dict.get("blue", 0) * 255)
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    cell_formats = []
+    for r_idx, row in enumerate(rows):
+        for c_idx, cell in enumerate(row.get("values", [])):
+            fmt = cell.get("userEnteredFormat")
+            if not fmt:
+                continue
+            col_letter = _index_to_column_letter(start_col + c_idx)
+            cell_ref = f"{col_letter}{start_row + r_idx + 1}"
+
+            parts = []
+            tf = fmt.get("textFormat", {})
+            if tf.get("bold"):
+                parts.append("bold")
+            if tf.get("italic"):
+                parts.append("italic")
+            if tf.get("strikethrough"):
+                parts.append("strikethrough")
+            if tf.get("underline"):
+                parts.append("underline")
+            if tf.get("fontSize"):
+                parts.append(f"fontSize={tf['fontSize']}")
+            if tf.get("fontFamily"):
+                parts.append(f"font={tf['fontFamily']}")
+            fg = _rgba_to_hex(tf.get("foregroundColorStyle", {}).get("rgbColor") or tf.get("foregroundColor"))
+            if fg:
+                parts.append(f"textColor={fg}")
+
+            bg = _rgba_to_hex(fmt.get("backgroundColorStyle", {}).get("rgbColor") or fmt.get("backgroundColor"))
+            if bg and bg != "#ffffff":
+                parts.append(f"bgColor={bg}")
+
+            ha = fmt.get("horizontalAlignment")
+            if ha:
+                parts.append(f"align={ha}")
+
+            nf = fmt.get("numberFormat")
+            if nf:
+                parts.append(f"numberFormat={nf.get('type', '')}({nf.get('pattern', '')})")
+
+            if parts:
+                cell_formats.append(f"  {cell_ref}: {', '.join(parts)}")
+
+    if not cell_formats:
+        return f"No custom formatting in range '{range_name}' ({user_google_email})."
+
+    return (
+        f"Cell formatting for range '{range_name}' in spreadsheet "
+        f"{spreadsheet_id} ({user_google_email}):\n"
+        + "\n".join(cell_formats)
+    )
