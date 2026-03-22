@@ -12,7 +12,24 @@ from .sheets_tools import (
     create_spreadsheet,
     create_sheet,
 )
-from .sheets_tools_extended import *  # noqa: F401, F403
+from .sheets_tools_extended import (
+    batch_write_values,
+    get_sheet_formulas,
+    find_in_spreadsheet,
+    read_cell_format,
+    insert_chart,
+    delete_chart,
+    freeze_rows_columns,
+    auto_resize_columns,
+    set_column_widths,
+    set_dropdown_validation,
+    copy_formatting,
+    duplicate_sheet,
+    share_spreadsheet,
+    group_rows,
+    ungroup_rows,
+    raw_batch_update,
+)
 
 __all__ = [
     "list_spreadsheets",
@@ -21,4 +38,20 @@ __all__ = [
     "modify_sheet_values",
     "create_spreadsheet",
     "create_sheet",
+    "batch_write_values",
+    "get_sheet_formulas",
+    "find_in_spreadsheet",
+    "read_cell_format",
+    "insert_chart",
+    "delete_chart",
+    "freeze_rows_columns",
+    "auto_resize_columns",
+    "set_column_widths",
+    "set_dropdown_validation",
+    "copy_formatting",
+    "duplicate_sheet",
+    "share_spreadsheet",
+    "group_rows",
+    "ungroup_rows",
+    "raw_batch_update",
 ]
