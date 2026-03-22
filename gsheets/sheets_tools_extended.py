@@ -567,3 +567,361 @@ async def delete_chart(
         f"Chart {chart_id} deleted from spreadsheet {spreadsheet_id} "
         f"({user_google_email})."
     )
+
+
+@server.tool()
+@handle_http_errors("freeze_rows_columns", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def freeze_rows_columns(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    sheet_name: Optional[str] = None,
+    frozen_rows: Optional[int] = None,
+    frozen_columns: Optional[int] = None,
+) -> str:
+    """
+    Freeze (pin) rows and/or columns so they stay visible when scrolling.
+    Set to 0 to unfreeze.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        sheet_name (str): Name of the sheet. Defaults to first sheet.
+        frozen_rows (int): Number of rows to freeze. 0 to unfreeze. Optional.
+        frozen_columns (int): Number of columns to freeze. 0 to unfreeze. Optional.
+
+    Returns:
+        str: Confirmation message.
+    """
+    logger.info(f"[freeze_rows_columns] Invoked. Email: '{user_google_email}'")
+
+    if frozen_rows is None and frozen_columns is None:
+        raise UserInputError("At least one of 'frozen_rows' or 'frozen_columns' is required.")
+
+    sheet_id = await _resolve_sheet_id(service, spreadsheet_id, sheet_name)
+
+    grid_properties = {}
+    fields = []
+    if frozen_rows is not None:
+        grid_properties["frozenRowCount"] = frozen_rows
+        fields.append("gridProperties.frozenRowCount")
+    if frozen_columns is not None:
+        grid_properties["frozenColumnCount"] = frozen_columns
+        fields.append("gridProperties.frozenColumnCount")
+
+    request = {
+        "updateSheetProperties": {
+            "properties": {
+                "sheetId": sheet_id,
+                "gridProperties": grid_properties,
+            },
+            "fields": ",".join(fields),
+        }
+    }
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": [request]})
+        .execute
+    )
+
+    parts = []
+    if frozen_rows is not None:
+        parts.append(f"{frozen_rows} row(s)")
+    if frozen_columns is not None:
+        parts.append(f"{frozen_columns} column(s)")
+
+    return (
+        f"Frozen {' and '.join(parts)} in spreadsheet {spreadsheet_id} "
+        f"({user_google_email})."
+    )
+
+
+@server.tool()
+@handle_http_errors("auto_resize_columns", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def auto_resize_columns(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    sheet_name: Optional[str] = None,
+    start_column: Optional[str] = None,
+    end_column: Optional[str] = None,
+) -> str:
+    """
+    Auto-resize columns to fit their content.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        sheet_name (str): Name of the sheet. Defaults to first sheet.
+        start_column (str): Start column letter (e.g. "A"). Defaults to first column.
+        end_column (str): End column letter (e.g. "Z"). Defaults to last column.
+
+    Returns:
+        str: Confirmation message.
+    """
+    logger.info(f"[auto_resize_columns] Invoked. Email: '{user_google_email}'")
+
+    sheet_id = await _resolve_sheet_id(service, spreadsheet_id, sheet_name)
+
+    dimension_range = {"sheetId": sheet_id, "dimension": "COLUMNS"}
+    if start_column:
+        dimension_range["startIndex"] = _column_to_index(start_column)
+    if end_column:
+        idx = _column_to_index(end_column)
+        dimension_range["endIndex"] = idx + 1 if idx is not None else None
+
+    request = {"autoResizeDimensions": {"dimensions": dimension_range}}
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": [request]})
+        .execute
+    )
+
+    col_desc = f"{start_column or 'A'} to {end_column or 'end'}"
+    return (
+        f"Auto-resized columns {col_desc} in spreadsheet {spreadsheet_id} "
+        f"({user_google_email})."
+    )
+
+
+@server.tool()
+@handle_http_errors("set_column_widths", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def set_column_widths(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    column_widths: str,
+    sheet_name: Optional[str] = None,
+) -> str:
+    """
+    Set specific pixel widths for columns.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        column_widths (str): JSON array of {"column": "A", "width": 150} objects. Required.
+        sheet_name (str): Name of the sheet. Defaults to first sheet.
+
+    Returns:
+        str: Confirmation message.
+    """
+    logger.info(f"[set_column_widths] Invoked. Email: '{user_google_email}'")
+
+    try:
+        parsed = json.loads(column_widths)
+    except json.JSONDecodeError as e:
+        raise UserInputError(f"Invalid JSON for 'column_widths': {e}")
+
+    if not isinstance(parsed, list) or not parsed:
+        raise UserInputError("'column_widths' must be a non-empty JSON array.")
+
+    sheet_id = await _resolve_sheet_id(service, spreadsheet_id, sheet_name)
+
+    requests = []
+    for item in parsed:
+        col = item.get("column")
+        width = item.get("width")
+        if not col or width is None:
+            raise UserInputError(f"Each item needs 'column' and 'width'. Got: {item}")
+        col_idx = _column_to_index(col)
+        if col_idx is None:
+            raise UserInputError(f"Invalid column letter: '{col}'")
+        requests.append({
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "dimension": "COLUMNS",
+                    "startIndex": col_idx,
+                    "endIndex": col_idx + 1,
+                },
+                "properties": {"pixelSize": width},
+                "fields": "pixelSize",
+            }
+        })
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests})
+        .execute
+    )
+
+    return (
+        f"Set widths for {len(requests)} column(s) in spreadsheet {spreadsheet_id} "
+        f"({user_google_email})."
+    )
+
+
+@server.tool()
+@handle_http_errors("set_dropdown_validation", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def set_dropdown_validation(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    range_name: str,
+    values: Optional[str] = None,
+    strict: bool = True,
+    input_message: Optional[str] = None,
+) -> str:
+    """
+    Add or remove a dropdown validation on a range. Omit 'values' to clear.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        range_name (str): A1 notation range (e.g. "Sheet1!B2:B100"). Required.
+        values (str): JSON array of allowed dropdown values (e.g. '["Yes","No","Maybe"]').
+            Omit or null to remove the dropdown. Optional.
+        strict (bool): If True, reject values not in the list. Defaults to True.
+        input_message (str): Help text shown when cell is selected. Optional.
+
+    Returns:
+        str: Confirmation message.
+    """
+    logger.info(f"[set_dropdown_validation] Invoked. Email: '{user_google_email}'")
+
+    metadata = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(spreadsheetId=spreadsheet_id, fields="sheets.properties(sheetId,title)")
+        .execute
+    )
+    sheets_list = metadata.get("sheets", [])
+    grid_range = _parse_a1_range(range_name, sheets_list)
+
+    rule = None
+    if values:
+        try:
+            parsed_values = json.loads(values)
+        except json.JSONDecodeError as e:
+            raise UserInputError(f"Invalid JSON for 'values': {e}")
+        if not isinstance(parsed_values, list):
+            raise UserInputError("'values' must be a JSON array of strings.")
+
+        rule = {
+            "condition": {
+                "type": "ONE_OF_LIST",
+                "values": [{"userEnteredValue": str(v)} for v in parsed_values],
+            },
+            "showCustomUi": True,
+            "strict": strict,
+        }
+        if input_message:
+            rule["inputMessage"] = input_message
+
+    request = {"setDataValidation": {"range": grid_range, "rule": rule}}
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": [request]})
+        .execute
+    )
+
+    action = "Set" if values else "Cleared"
+    return (
+        f"{action} dropdown validation on range '{range_name}' in spreadsheet "
+        f"{spreadsheet_id} ({user_google_email})."
+    )
+
+
+@server.tool()
+@handle_http_errors("copy_formatting", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def copy_formatting(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    source_range: str,
+    destination_range: str,
+) -> str:
+    """
+    Copy only formatting (not values) from one range to another.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        source_range (str): Source A1 notation (e.g. "Sheet1!A1:C3"). Required.
+        destination_range (str): Destination A1 notation. Required.
+
+    Returns:
+        str: Confirmation message.
+    """
+    logger.info(f"[copy_formatting] Invoked. Email: '{user_google_email}'")
+
+    metadata = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(spreadsheetId=spreadsheet_id, fields="sheets.properties(sheetId,title)")
+        .execute
+    )
+    sheets_list = metadata.get("sheets", [])
+    source_grid = _parse_a1_range(source_range, sheets_list)
+    dest_grid = _parse_a1_range(destination_range, sheets_list)
+
+    request = {
+        "copyPaste": {
+            "source": source_grid,
+            "destination": dest_grid,
+            "pasteType": "PASTE_FORMAT",
+        }
+    }
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": [request]})
+        .execute
+    )
+
+    return (
+        f"Copied formatting from '{source_range}' to '{destination_range}' "
+        f"in spreadsheet {spreadsheet_id} ({user_google_email})."
+    )
+
+
+@server.tool()
+@handle_http_errors("duplicate_sheet", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def duplicate_sheet(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    sheet_name: str,
+    new_name: Optional[str] = None,
+) -> str:
+    """
+    Duplicate a sheet within the same spreadsheet, including values, formulas,
+    formatting, and validation rules.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        sheet_name (str): Name of the sheet to duplicate. Required.
+        new_name (str): Name for the copy. Auto-generated if omitted.
+
+    Returns:
+        str: Confirmation with new sheet name and ID.
+    """
+    logger.info(f"[duplicate_sheet] Invoked. Email: '{user_google_email}'")
+
+    sheet_id = await _resolve_sheet_id(service, spreadsheet_id, sheet_name)
+
+    request = {"duplicateSheet": {"sourceSheetId": sheet_id}}
+    if new_name:
+        request["duplicateSheet"]["newSheetName"] = new_name
+
+    result = await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": [request]})
+        .execute
+    )
+
+    props = result["replies"][0]["duplicateSheet"]["properties"]
+    return (
+        f"Duplicated sheet '{sheet_name}' in spreadsheet {spreadsheet_id} "
+        f"({user_google_email}):\n"
+        f"  New name: {props['title']}\n"
+        f"  New sheet ID: {props['sheetId']}"
+    )
