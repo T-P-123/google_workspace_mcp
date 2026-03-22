@@ -348,3 +348,222 @@ async def read_cell_format(
         f"{spreadsheet_id} ({user_google_email}):\n"
         + "\n".join(cell_formats)
     )
+
+
+@server.tool()
+@handle_http_errors("insert_chart", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def insert_chart(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    sheet_name: str,
+    chart_type: str,
+    data_range: str,
+    title: Optional[str] = None,
+    x_axis_label: Optional[str] = None,
+    y_axis_label: Optional[str] = None,
+    stacked_type: str = "NOT_STACKED",
+    header_row: bool = True,
+    anchor_row: int = 0,
+    anchor_column: int = 0,
+    width_pixels: int = 600,
+    height_pixels: int = 400,
+) -> str:
+    """
+    Create a chart in a spreadsheet. Supports 8 chart types.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        sheet_name (str): Name of the sheet containing the data. Required.
+        chart_type (str): Chart type: COLUMN, BAR, LINE, AREA, SCATTER, PIE, COMBO, HISTOGRAM. Required.
+        data_range (str): A1 notation of data range (e.g. "A1:C10"). Required.
+        title (str): Chart title. Optional.
+        x_axis_label (str): X-axis label. Optional.
+        y_axis_label (str): Y-axis label. Optional.
+        stacked_type (str): NOT_STACKED, STACKED, or PERCENT_STACKED. Defaults to NOT_STACKED.
+        header_row (bool): Whether first row contains headers. Defaults to True.
+        anchor_row (int): Row index (0-based) for chart placement. Defaults to 0.
+        anchor_column (int): Column index (0-based) for chart placement. Defaults to 0.
+        width_pixels (int): Chart width in pixels. Defaults to 600.
+        height_pixels (int): Chart height in pixels. Defaults to 400.
+
+    Returns:
+        str: Confirmation with chart ID.
+    """
+    logger.info(
+        f"[insert_chart] Invoked. Email: '{user_google_email}', "
+        f"Spreadsheet: {spreadsheet_id}, Type: {chart_type}"
+    )
+
+    valid_types = {"COLUMN", "BAR", "LINE", "AREA", "SCATTER", "PIE", "COMBO", "HISTOGRAM"}
+    if chart_type.upper() not in valid_types:
+        raise UserInputError(f"Invalid chart_type '{chart_type}'. Must be one of: {', '.join(sorted(valid_types))}")
+
+    chart_type = chart_type.upper()
+    sheet_id = await _resolve_sheet_id(service, spreadsheet_id, sheet_name)
+
+    # Parse data range to get grid coordinates
+    _, a1_part = _split_sheet_and_range(data_range) if "!" in data_range else (None, data_range)
+    metadata = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(spreadsheetId=spreadsheet_id, fields="sheets.properties(sheetId,title)")
+        .execute
+    )
+    sheets_list = metadata.get("sheets", [])
+    grid_range = _parse_a1_range(
+        f"{sheet_name}!{a1_part}" if "!" not in data_range else data_range,
+        sheets_list,
+    )
+
+    start_row = grid_range.get("startRowIndex", 0)
+    end_row = grid_range.get("endRowIndex", 100)
+    start_col = grid_range.get("startColumnIndex", 0)
+    end_col = grid_range.get("endColumnIndex", 10)
+    num_data_cols = end_col - start_col - 1  # first col = labels/domain
+
+    position = {
+        "overlayPosition": {
+            "anchorCell": {
+                "sheetId": sheet_id,
+                "rowIndex": anchor_row,
+                "columnIndex": anchor_column,
+            },
+            "widthPixels": width_pixels,
+            "heightPixels": height_pixels,
+        }
+    }
+
+    if chart_type == "PIE":
+        spec = {
+            "title": title or "",
+            "pieChart": {
+                "legendPosition": "LABELED_LEGEND",
+                "domain": {
+                    "sourceRange": {
+                        "sources": [{
+                            "sheetId": sheet_id,
+                            "startRowIndex": start_row,
+                            "endRowIndex": end_row,
+                            "startColumnIndex": start_col,
+                            "endColumnIndex": start_col + 1,
+                        }]
+                    }
+                },
+                "series": {
+                    "sourceRange": {
+                        "sources": [{
+                            "sheetId": sheet_id,
+                            "startRowIndex": start_row,
+                            "endRowIndex": end_row,
+                            "startColumnIndex": start_col + 1,
+                            "endColumnIndex": start_col + 2,
+                        }]
+                    }
+                },
+            },
+        }
+    else:
+        series = []
+        for i in range(max(1, num_data_cols)):
+            series.append({
+                "series": {
+                    "sourceRange": {
+                        "sources": [{
+                            "sheetId": sheet_id,
+                            "startRowIndex": start_row,
+                            "endRowIndex": end_row,
+                            "startColumnIndex": start_col + 1 + i,
+                            "endColumnIndex": start_col + 2 + i,
+                        }]
+                    }
+                },
+                "targetAxis": "LEFT_AXIS",
+            })
+
+        spec = {
+            "title": title or "",
+            "basicChart": {
+                "chartType": chart_type,
+                "stackedType": stacked_type,
+                "legendPosition": "BOTTOM_LEGEND",
+                "axis": [
+                    {"position": "BOTTOM_AXIS", "title": x_axis_label or ""},
+                    {"position": "LEFT_AXIS", "title": y_axis_label or ""},
+                ],
+                "domains": [{
+                    "domain": {
+                        "sourceRange": {
+                            "sources": [{
+                                "sheetId": sheet_id,
+                                "startRowIndex": start_row,
+                                "endRowIndex": end_row,
+                                "startColumnIndex": start_col,
+                                "endColumnIndex": start_col + 1,
+                            }]
+                        }
+                    }
+                }],
+                "series": series,
+                "headerCount": 1 if header_row else 0,
+            },
+        }
+
+    request = {"addChart": {"chart": {"spec": spec, "position": position}}}
+
+    result = await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": [request]})
+        .execute
+    )
+
+    chart_id = result["replies"][0]["addChart"]["chart"]["chartId"]
+
+    return (
+        f"Chart created in spreadsheet {spreadsheet_id} ({user_google_email}):\n"
+        f"  Type: {chart_type}\n"
+        f"  Title: {title or '(none)'}\n"
+        f"  Chart ID: {chart_id}\n"
+        f"  Data range: {data_range}"
+    )
+
+
+@server.tool()
+@handle_http_errors("delete_chart", is_read_only=False, service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def delete_chart(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    chart_id: int,
+) -> str:
+    """
+    Delete a chart from a spreadsheet by its chart ID.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        chart_id (int): The ID of the chart to delete. Required.
+
+    Returns:
+        str: Confirmation message.
+    """
+    logger.info(
+        f"[delete_chart] Invoked. Email: '{user_google_email}', "
+        f"Spreadsheet: {spreadsheet_id}, Chart: {chart_id}"
+    )
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={"requests": [{"deleteEmbeddedObject": {"objectId": chart_id}}]},
+        )
+        .execute
+    )
+
+    return (
+        f"Chart {chart_id} deleted from spreadsheet {spreadsheet_id} "
+        f"({user_google_email})."
+    )
